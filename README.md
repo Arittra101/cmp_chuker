@@ -24,6 +24,7 @@ testers, not for end users.
 | Gradle path | Folder | Description |
 |-------------|--------|-------------|
 | `:shared` | `chucker-sdk/` | Shared KMP library (Room KMP, Compose UI, Ktor plugin) |
+| `:shared-no-op` | `chucker-sdk-no-op/` | Same public API, empty bodies — the release-build stand-in |
 | `:sample-app` | `sample-app/` | Compose Multiplatform sample app — shared UI in `commonMain`, thin Android + iOS entry points |
 
 > The library module is **`chucker-sdk`** on disk; Gradle exposes it as **`:shared`** so commands match the usual KMP template.
@@ -45,6 +46,9 @@ Only `init` is platform-specific — Android has an `Application`, iOS does not,
 ```bash
 # Android library (AAR)
 ./gradlew :shared:assembleDebug
+
+# No-op release variant
+./gradlew :shared-no-op:assembleRelease
 
 # Android sample APK
 ./gradlew :sample-app:assembleDebug
@@ -215,6 +219,58 @@ startKoin { modules(appModule, CmpChucker.koinModule()) }
 `CmpChucker.init()` is idempotent and loads into an existing Koin if the host already started one.
 
 **Swift-only hosts:** the SDK's API surface is Compose + Ktor types, which are not exported to Objective-C — drive it from Kotlin and hand Swift a `UIViewController`, as `:sample-app` does.
+
+## Keeping the inspector out of release builds
+
+The inspector is a debug tool: it ships a Compose UI, Room and a bundled SQLite binary, and it
+stores every request body on disk. None of that belongs in a release build.
+
+`debugImplementation` alone is not enough — your own code references `CmpChucker`,
+`createChuckerHttpClient()` and `CmpChuckerOverlay()`, so the release variant would fail to
+compile. That is what **`:shared-no-op`** is for: it declares exactly the same four public
+declarations in the same packages, with empty bodies and no dependency on Room, Koin, Compose UI or
+SQLite. The release AAR is ~5 KB.
+
+| | `:shared` | `:shared-no-op` |
+|---|---|---|
+| `CmpChucker.init(context)` / `init()` | opens the database, loads the Koin module | does nothing |
+| `createChuckerHttpClient { }` | installs `InspectorPlugin` | plain `HttpClient` |
+| `InspectorPlugin` | captures and stores every call | registers no interceptor |
+| `CmpChuckerOverlay()` | draws the bug button and inspector | emits nothing |
+
+### Android-only host app
+
+```kotlin
+dependencies {
+    debugImplementation("org.getscol:shared:1.0.5")
+    releaseImplementation("org.getscol:shared-no-op:1.0.5")
+}
+```
+
+Locally: `debugImplementation(projects.shared)` / `releaseImplementation(projects.sharedNoOp)`.
+
+Nothing else changes — the call sites compile and run against either artifact.
+
+### Compose Multiplatform host app
+
+Gradle cannot vary a `commonMain` dependency per Android build type, so a KMP host that calls the
+SDK from shared code cannot use the swap directly. Two options:
+
+- **Keep the SDK calls in `androidMain`** (and `iosMain`) rather than `commonMain`, then apply the
+  `debugImplementation` / `releaseImplementation` split above. The overlay is one composable, so
+  this usually means a small `expect fun DebugOverlay()`.
+- **Swap the whole dependency per build**, e.g. depend on `:shared-no-op` in the release-flavoured
+  build and `:shared` otherwise. `:sample-app` deliberately does neither — it is the integration
+  reference and always uses the real SDK.
+
+### Publishing both
+
+`libraryVersion` in `gradle.properties` drives both modules, so publish them together and keep the
+versions identical:
+
+```bash
+./gradlew :shared:publishAndroid :shared-no-op:publishAndroid
+```
 
 ## Tests
 

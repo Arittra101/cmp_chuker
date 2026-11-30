@@ -253,15 +253,57 @@ Nothing else changes — the call sites compile and run against either artifact.
 
 ### Compose Multiplatform host app
 
-Gradle cannot vary a `commonMain` dependency per Android build type, so a KMP host that calls the
-SDK from shared code cannot use the swap directly. Two options:
+`commonMain` has no notion of a build type, so the dependency cannot be *declared* per variant —
+but it can be *substituted* per variant, because each Android variant resolves through its own
+configuration. Keep the dependency where it is and add one block (`:sample-app` does exactly this):
 
-- **Keep the SDK calls in `androidMain`** (and `iosMain`) rather than `commonMain`, then apply the
-  `debugImplementation` / `releaseImplementation` split above. The overlay is one composable, so
-  this usually means a small `expect fun DebugOverlay()`.
-- **Swap the whole dependency per build**, e.g. depend on `:shared-no-op` in the release-flavoured
-  build and `:shared` otherwise. `:sample-app` deliberately does neither — it is the integration
-  reference and always uses the real SDK.
+```kotlin
+// composeApp/build.gradle.kts
+val xcodeRelease = System.getenv("CONFIGURATION") == "Release"
+
+configurations.matching {
+    xcodeRelease || (it.name.contains("Release") && !it.name.startsWith("ios"))
+}.configureEach {
+    resolutionStrategy.dependencySubstitution {
+        substitute(module("org.getscol:shared"))
+            .using(module("org.getscol:shared-no-op:1.0.6"))
+            .because("the inspector is a debug tool and must not ship to end users")
+    }
+}
+```
+
+Your own code never changes — `CmpChucker.init(...)`, `createChuckerHttpClient()` and
+`CmpChuckerOverlay()` stay in `commonMain` and keep compiling, because the no-op declares the same
+API. There is no flag to remember before a release build.
+
+| | picks |
+|---|---|
+| `assembleDebug` | real inspector |
+| `assembleRelease` | no-op |
+| Xcode **Debug** / `linkDebugFramework…` from a terminal | real inspector |
+| Xcode **Release** (Archive), which sets `CONFIGURATION=Release` | no-op |
+
+Measured on `:sample-app`: the release APK drops to 10 MB from the debug build's 26 MB, with zero
+Room or SQLite entries and no `libsqliteJni.so` (~1 MB per ABI). Both iOS compilations succeed
+against either module.
+
+Two things the rule depends on:
+
+- **Match `Release` anywhere in the name, not as a prefix.** A host app with product flavors names
+  its configurations `qaReleaseCompileClasspath` / `prodReleaseCompileClasspath`; nothing starts
+  with `release`, so a prefix test matches *nothing* and ships the inspector with no error. The
+  `!startsWith("ios")` guard excludes Kotlin/Native's `iosArm64ReleaseFrameworkExport`, whose
+  exported API would otherwise disagree with the single klib classpath the compiler saw.
+- **iOS only switches when the build comes from Xcode.** Kotlin/Native resolves a single
+  `iosArm64CompileKlibraries` for both build types, so `CONFIGURATION` is the only signal. Building
+  a release framework straight from a terminal leaves it unset, and you get the real inspector —
+  add `-Pchucker.enabled=false` handling if you need that path covered too.
+
+> `debugImplementation(projects.shared)` / `releaseImplementation(projects.sharedNoOp)` is enough
+> for an **Android-only** host, and works even with the calls in `commonMain`, since the Android
+> target compiles `commonMain` sources against the variant classpath. It breaks an iOS target:
+> Kotlin/Native never sees those Android-only configurations, so every SDK reference in
+> `commonMain` goes unresolved.
 
 ### Publishing both
 

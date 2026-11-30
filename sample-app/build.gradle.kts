@@ -89,3 +89,28 @@ android {
         targetCompatibility = JavaVersion.VERSION_11
     }
 }
+
+/**
+ * Release builds get :shared-no-op — the same public API with empty bodies — in place of the real
+ * inspector, so Room, the Compose UI and the bundled SQLite binary never reach end users.
+ *
+ * The dependency stays declared once in commonMain: it is swapped at resolution time instead,
+ * because commonMain has no notion of a build type while each Android variant resolves through its
+ * own configuration. iOS has no such split — Kotlin/Native compiles one klib classpath for both
+ * build types — so it keys off the CONFIGURATION variable Xcode sets when archiving.
+ *
+ * Match on "Release" anywhere rather than a prefix: a host app with product flavors names its
+ * configurations qaReleaseCompileClasspath / prodReleaseCompileClasspath, and a prefix test would
+ * silently match nothing and ship the inspector. Kotlin/Native's iosArm64ReleaseFrameworkExport is
+ * excluded by hand, since substituting there would disagree with the single klib classpath the
+ * compiler actually saw.
+ */
+val xcodeRelease = System.getenv("CONFIGURATION") == "Release"
+
+configurations.matching { xcodeRelease || (it.name.contains("Release") && !it.name.startsWith("ios")) }.configureEach {
+    resolutionStrategy.dependencySubstitution {
+        substitute(project(":shared"))
+            .using(project(":shared-no-op"))
+            .because("the inspector is a debug tool and must not ship to end users")
+    }
+}
